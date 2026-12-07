@@ -159,7 +159,8 @@ The following attribute template can be used to configure this model:
   "accel_rotation_smoothing_alpha": <float>,
   "jog_idle_off_sec": <float>,
   "stream_deck_name": "<string>",
-  "jog_key": "<string>"
+  "jog_key": "<string>",
+  "axis_key": "<string>"
 }
 ```
 
@@ -188,8 +189,9 @@ The following attributes are available for this model:
 | `accel_rotation_exponent`        | float  | Optional  | Override of `accel_exponent` for rotation axes. Falls back to the translation value.                                                          |
 | `accel_rotation_smoothing_alpha` | float  | Optional  | Override of `accel_smoothing_alpha` for rotation axes. Falls back to the translation value.                                                   |
 | `jog_idle_off_sec`               | float  | Optional  | Seconds without a dial turn before the jog wheels switch themselves off. Defaults to `300`. A negative value keeps them on until switched off. |
-| `stream_deck_name`               | string | Optional  | Stream deck service whose `jog_key` shows whether the jog wheels are on. Added as an optional dependency.                                     |
-| `jog_key`                        | string | Optional  | The key on `stream_deck_name` that shows the jog state, by index or name. Required when `stream_deck_name` is set.                            |
+| `stream_deck_name`               | string | Optional  | Stream deck service whose `jog_key` and `axis_key` show the jog state and axis mode. Added as an optional dependency. Needs at least one of the two keys. |
+| `jog_key`                        | string | Optional  | The key on `stream_deck_name` that shows whether the jog wheels are on, by index or name.                                                     |
+| `axis_key`                       | string | Optional  | The key on `stream_deck_name` that shows the axis mode, by index or name.                                                                     |
 
 The acceleration multiplier for an axis is computed every drain window as:
 
@@ -211,7 +213,8 @@ multiplier = clamp((smoothed / threshold) ^ exponent, 1, max_multiplier)
   "dial_move_rz_deg": 2,
   "accel_max_multiplier": 8,
   "stream_deck_name": "streamdeck-dials",
-  "jog_key": "2"
+  "jog_key": "2",
+  "axis_key": "3"
 }
 ```
 
@@ -268,6 +271,12 @@ In `rotation` mode, `dial_move_x`, `dial_move_y` and `dial_move_z` are routed
 to `rx`, `ry` and `rz`, so the same three dials can switch between translating
 and rotating. `dial_move_orientation` and the explicit `rx`/`ry`/`rz` commands
 are unaffected. The service starts in `translation` mode.
+
+With `stream_deck_name` and `axis_key` set, the service paints that key
+`Move XYZ` in gray in `translation` mode or `Rotate` in dark orange in
+`rotation` mode, as soon as the mode changes and again every 30 seconds. Point
+`axis_key` at the deck key that sends `toggle_axis_mode`, so the key that
+switches the mode also shows it.
 
 | Command                              | Response                                           |
 | ------------------------------------ | -------------------------------------------------- |
