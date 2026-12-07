@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"testing"
+	"time"
 
 	"github.com/golang/geo/r3"
 	"go.viam.com/rdk/logging"
@@ -37,6 +38,8 @@ func newTestService(t *testing.T, cfg *DialControlMotionConfig) *dialControlMoti
 		pendingCounts:  make(map[string]int),
 		smoothedCounts: make(map[string]float64),
 		axisMode:       axisModeTranslation,
+		jogEnabled:     true,
+		now:            time.Now,
 	}
 }
 
