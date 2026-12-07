@@ -920,7 +920,7 @@ func (d *fakeDeck) sent() []map[string]any {
 	return append([]map[string]any(nil), d.updates...)
 }
 
-func jogKeyPaint(update map[string]any, key string) map[string]any {
+func sentPaint(update map[string]any, key string) map[string]any {
 	return update["keys"].(map[string]any)[key].(map[string]any)
 }
 
@@ -942,7 +942,7 @@ func TestPaintJogKey(t *testing.T) {
 	if len(sent) != 1 {
 		t.Fatalf("first paint sent %d updates, want 1", len(sent))
 	}
-	if p := jogKeyPaint(sent[0], "2"); p["text"] != "Jog off" || p["color"] != "red" {
+	if p := sentPaint(sent[0], "2"); p["text"] != "Jog off" || p["color"] != "red" {
 		t.Errorf("off paint = %v, want Jog off / red", p)
 	}
 
@@ -958,7 +958,7 @@ func TestPaintJogKey(t *testing.T) {
 	if len(sent) != 2 {
 		t.Fatalf("after switching on sent %d updates, want 2", len(sent))
 	}
-	if p := jogKeyPaint(sent[1], "2"); p["text"] != "Jog on" || p["color"] != "green" {
+	if p := sentPaint(sent[1], "2"); p["text"] != "Jog on" || p["color"] != "green" {
 		t.Errorf("on paint = %v, want Jog on / green", p)
 	}
 
@@ -983,7 +983,7 @@ func TestPaintJogKey(t *testing.T) {
 	deck.mu.Unlock()
 	s.paintDeckKeys()
 	sent = deck.sent()
-	if p := jogKeyPaint(sent[len(sent)-1], "2"); p["text"] != "Jog off" {
+	if p := sentPaint(sent[len(sent)-1], "2"); p["text"] != "Jog off" {
 		t.Errorf("paint after the deck recovered = %v, want Jog off", p)
 	}
 }
@@ -998,7 +998,7 @@ func TestJogKeyLoopPaintsOnStartAndChange(t *testing.T) {
 		t.Helper()
 		deadline := time.Now().Add(time.Second)
 		for time.Now().Before(deadline) {
-			if sent := deck.sent(); len(sent) > 0 && jogKeyPaint(sent[len(sent)-1], "jog")["text"] == text {
+			if sent := deck.sent(); len(sent) > 0 && sentPaint(sent[len(sent)-1], "jog")["text"] == text {
 				return
 			}
 			time.Sleep(5 * time.Millisecond)
@@ -1022,4 +1022,105 @@ func TestJogMissingDeck(t *testing.T) {
 	if res, err := s.DoCommand(context.Background(), map[string]any{"toggle_jog": true}); err != nil || res["jog_enabled"] != true {
 		t.Errorf("toggle_jog without a deck = (%v, %v), want on", res, err)
 	}
+}
+
+func TestConfigValidateAxisKeyOnly(t *testing.T) {
+	cfg := &DialControlMotionConfig{ArmName: "arm", StreamDeckName: "deck", AxisKey: "3"}
+	_, opt, err := cfg.Validate("p")
+	if err != nil {
+		t.Fatalf("Validate with only axis_key: %v", err)
+	}
+	if len(opt) != 1 {
+		t.Errorf("optional deps = %v, want the deck", opt)
+	}
+}
+
+// TestPaintAxisKey checks what the axis key is sent for each mode.
+func TestPaintAxisKey(t *testing.T) {
+	deck := newFakeDeck()
+	s := newTestService(t, &DialControlMotionConfig{StreamDeckName: "deck", AxisKey: "3"})
+	s.deck = deck
+	s.deckKeys = []*deckKey{{key: "3", what: "axis mode", paint: s.axisKeyPaint}}
+
+	s.paintDeckKeys()
+	if _, err := s.toggleAxisMode(); err != nil {
+		t.Fatal(err)
+	}
+	s.paintDeckKeys()
+	if _, err := s.setAxisMode(axisModeTranslation); err != nil {
+		t.Fatal(err)
+	}
+	s.paintDeckKeys()
+
+	sent := deck.sent()
+	want := [][2]string{{"Move XYZ", "gray"}, {"Rotate", "darkorange"}, {"Move XYZ", "gray"}}
+	if len(sent) != len(want) {
+		t.Fatalf("sent %d updates, want %d: %v", len(sent), len(want), sent)
+	}
+	for i, w := range want {
+		if p := sentPaint(sent[i], "3"); p["text"] != w[0] || p["color"] != w[1] {
+			t.Errorf("update %d = %v, want %s / %s", i, p, w[0], w[1])
+		}
+	}
+}
+
+// TestPaintDeckKeysSeparately checks that a key the deck refuses does not hold
+// back the other key.
+func TestPaintDeckKeysSeparately(t *testing.T) {
+	deck := newFakeDeck()
+	deck.DoFunc = func(_ context.Context, cmd map[string]any) (map[string]any, error) {
+		update := cmd["update_display"].(map[string]any)
+		if _, bad := update["keys"].(map[string]any)["missing"]; bad {
+			return nil, errors.New("no key named missing")
+		}
+		deck.mu.Lock()
+		defer deck.mu.Unlock()
+		deck.updates = append(deck.updates, update)
+		return map[string]any{}, nil
+	}
+	s := newTestService(t, &DialControlMotionConfig{StreamDeckName: "deck", JogKey: "missing", AxisKey: "3"})
+	s.deck = deck
+	s.deckKeys = []*deckKey{
+		{key: "missing", what: "jog state", paint: s.jogKeyPaint},
+		{key: "3", what: "axis mode", paint: s.axisKeyPaint},
+	}
+	s.paintDeckKeys()
+	sent := deck.sent()
+	if len(sent) != 1 || sentPaint(sent[0], "3")["text"] != "Move XYZ" {
+		t.Errorf("sent %v, want only the axis key", sent)
+	}
+}
+
+// TestDeckKeyLoopRepaintsAxisKeyOnToggle runs the service with both keys and
+// checks that toggling the axis mode repaints the axis key at once.
+func TestDeckKeyLoopRepaintsAxisKeyOnToggle(t *testing.T) {
+	deck := newFakeDeck()
+	s := newJogTestService(t, &DialControlMotionConfig{ArmName: "arm", StreamDeckName: "deck", JogKey: "jog", AxisKey: "axis"}, deck)
+
+	lastFor := func(key string) string {
+		sent := deck.sent()
+		for i := len(sent) - 1; i >= 0; i-- {
+			if p, ok := sent[i]["keys"].(map[string]any)[key]; ok {
+				return p.(map[string]any)["text"].(string)
+			}
+		}
+		return ""
+	}
+	waitFor := func(key, text string) {
+		t.Helper()
+		deadline := time.Now().Add(500 * time.Millisecond)
+		for time.Now().Before(deadline) {
+			if lastFor(key) == text {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("key %q never showed %q; sent %v", key, text, deck.sent())
+	}
+	waitFor("jog", "Jog off")
+	waitFor("axis", "Move XYZ")
+	if _, err := s.DoCommand(context.Background(), map[string]any{"toggle_axis_mode": true}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("axis", "Rotate")
 }
