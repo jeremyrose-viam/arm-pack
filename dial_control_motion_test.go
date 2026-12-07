@@ -876,7 +876,7 @@ func TestDrainLoopRespectsJog(t *testing.T) {
 func TestConfigValidateStreamDeck(t *testing.T) {
 	cfg := &DialControlMotionConfig{ArmName: "arm", StreamDeckName: "deck"}
 	if _, _, err := cfg.Validate("p"); err == nil {
-		t.Error("stream_deck_name without jog_key: expected error, got nil")
+		t.Error("stream_deck_name without jog_key or axis_key: expected error, got nil")
 	}
 	cfg.JogKey = "2"
 	req, opt, err := cfg.Validate("p")
@@ -933,10 +933,11 @@ func TestPaintJogKey(t *testing.T) {
 	s := newTestService(t, &DialControlMotionConfig{StreamDeckName: "deck", JogKey: "2"})
 	s.logger = logger
 	s.deck = deck
+	s.deckKeys = []*deckKey{{key: "2", what: "jog state", paint: s.jogKeyPaint}}
 	s.now = func() time.Time { return now }
 	s.jogEnabled = false
 
-	s.paintJogKey()
+	s.paintDeckKeys()
 	sent := deck.sent()
 	if len(sent) != 1 {
 		t.Fatalf("first paint sent %d updates, want 1", len(sent))
@@ -946,13 +947,13 @@ func TestPaintJogKey(t *testing.T) {
 	}
 
 	now = now.Add(10 * time.Second)
-	s.paintJogKey()
+	s.paintDeckKeys()
 	if n := len(deck.sent()); n != 1 {
 		t.Errorf("unchanged state within the repaint interval sent %d updates, want still 1", n)
 	}
 
 	s.setJogEnabled(true, "set")
-	s.paintJogKey()
+	s.paintDeckKeys()
 	sent = deck.sent()
 	if len(sent) != 2 {
 		t.Fatalf("after switching on sent %d updates, want 2", len(sent))
@@ -961,8 +962,8 @@ func TestPaintJogKey(t *testing.T) {
 		t.Errorf("on paint = %v, want Jog on / green", p)
 	}
 
-	now = now.Add(jogKeyRepaintEvery)
-	s.paintJogKey()
+	now = now.Add(deckKeyRepaintEvery)
+	s.paintDeckKeys()
 	if n := len(deck.sent()); n != 3 {
 		t.Errorf("after the repaint interval sent %d updates, want 3", n)
 	}
@@ -972,15 +973,15 @@ func TestPaintJogKey(t *testing.T) {
 	deck.err = errors.New("deck unplugged")
 	deck.mu.Unlock()
 	s.setJogEnabled(false, "set")
-	s.paintJogKey()
-	s.paintJogKey()
+	s.paintDeckKeys()
+	s.paintDeckKeys()
 	if n := logs.FilterMessage("cannot show the jog state on the stream deck").Len(); n != 1 {
 		t.Errorf("deck error logged %d times, want 1", n)
 	}
 	deck.mu.Lock()
 	deck.err = nil
 	deck.mu.Unlock()
-	s.paintJogKey()
+	s.paintDeckKeys()
 	sent = deck.sent()
 	if p := jogKeyPaint(sent[len(sent)-1], "2"); p["text"] != "Jog off" {
 		t.Errorf("paint after the deck recovered = %v, want Jog off", p)
