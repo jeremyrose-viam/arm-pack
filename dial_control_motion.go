@@ -48,6 +48,14 @@ const (
 	// defaultJogIdleOff is how long the jog wheels stay on without a dial turn
 	// before they switch themselves off.
 	defaultJogIdleOff = 5 * time.Minute
+
+	// jogKeyCheckEvery is how often the jog key is checked against the state,
+	// which also retries a paint the deck refused.
+	jogKeyCheckEvery = time.Second
+	// jogKeyRepaintEvery repaints the jog key even when nothing changed, since
+	// a restarted deck draws its keys from config.
+	jogKeyRepaintEvery = 30 * time.Second
+	jogKeyCallTimeout  = 2 * time.Second
 )
 
 func init() {
@@ -103,6 +111,12 @@ type DialControlMotionConfig struct {
 	// turn before they switch themselves off. Unset or 0 means 300; a negative
 	// value keeps them on until they are switched off.
 	JogIdleOffSec float64 `json:"jog_idle_off_sec,omitempty"`
+
+	// StreamDeckName is a stream deck service whose JogKey shows whether the
+	// jog wheels are on. JogKey is the key's index or name, as the deck's
+	// update_display command takes it.
+	StreamDeckName string `json:"stream_deck_name,omitempty"`
+	JogKey         string `json:"jog_key,omitempty"`
 }
 
 func isRotationAxis(axis string) bool {
@@ -113,7 +127,16 @@ func (cfg *DialControlMotionConfig) Validate(path string) ([]string, []string, e
 	if cfg.ArmName == "" {
 		return nil, nil, resource.NewConfigValidationFieldRequiredError(path, "arm_name")
 	}
-	return []string{arm.Named(cfg.ArmName).String()}, nil, nil
+	var optional []string
+	if cfg.StreamDeckName != "" {
+		if cfg.JogKey == "" {
+			return nil, nil, fmt.Errorf("%s: jog_key is required when stream_deck_name is set", path)
+		}
+		// Optional: the deck's keys and dials already depend on this service,
+		// and the jog wheels must work while the deck is down.
+		optional = append(optional, generic.Named(cfg.StreamDeckName).String())
+	}
+	return []string{arm.Named(cfg.ArmName).String()}, optional, nil
 }
 
 // jogIdleOff returns how long the jog wheels may sit idle before switching
@@ -260,6 +283,15 @@ type dialControlMotion struct {
 	lastJogActivity time.Time
 
 	now func() time.Time
+
+	// deck is the stream deck that shows the jog state on jogKey, or nil.
+	// jogKeyChanged wakes jogKeyLoop when the state changes. The painted
+	// fields are owned by jogKeyLoop.
+	deck            resource.Resource
+	jogKeyChanged   chan struct{}
+	paintedOn       *bool
+	paintedAt       time.Time
+	lastJogKeyError string
 }
 
 func newDialControlMotion(_ context.Context, deps resource.Dependencies, rawConf resource.Config, logger logging.Logger) (resource.Resource, error) {
@@ -288,6 +320,16 @@ func newDialControlMotion(_ context.Context, deps resource.Dependencies, rawConf
 		smoothedCounts: make(map[string]float64),
 		axisMode:       axisModeTranslation,
 		now:            time.Now,
+		jogKeyChanged:  make(chan struct{}, 1),
+	}
+	if conf.StreamDeckName != "" {
+		deck, err := generic.FromProvider(deps, conf.StreamDeckName)
+		if err != nil {
+			logger.Warnw("stream deck not available; the jog key will not show whether the jog wheels are on",
+				"stream_deck_name", conf.StreamDeckName, "error", err)
+		} else {
+			s.deck = deck
+		}
 	}
 
 	logger.Infow("dial-control-motion starting",
@@ -309,6 +351,9 @@ func newDialControlMotion(_ context.Context, deps resource.Dependencies, rawConf
 	)
 
 	go s.drainLoop()
+	if s.deck != nil {
+		go s.jogKeyLoop()
+	}
 	return s, nil
 }
 
@@ -422,6 +467,7 @@ func (s *dialControlMotion) setJogEnabled(on bool, how string) map[string]any {
 	}
 	if changed {
 		s.logger.Infow("jog wheels "+jogWord(on), "how", how)
+		s.jogStateChanged()
 	}
 	return map[string]any{"jog_enabled": on}
 }
@@ -442,7 +488,65 @@ func (s *dialControlMotion) switchOffIfIdle() {
 	if expired {
 		s.dropPending()
 		s.logger.Infow("jog wheels off", "how", "idle", "idle_for", idle)
+		s.jogStateChanged()
 	}
+}
+
+// jogStateChanged wakes jogKeyLoop without waiting for it.
+func (s *dialControlMotion) jogStateChanged() {
+	select {
+	case s.jogKeyChanged <- struct{}{}:
+	default:
+	}
+}
+
+// jogKeyLoop keeps the deck's jog key showing whether the jog wheels are on.
+func (s *dialControlMotion) jogKeyLoop() {
+	ticker := time.NewTicker(jogKeyCheckEvery)
+	defer ticker.Stop()
+	s.paintJogKey()
+	for {
+		select {
+		case <-s.cancelCtx.Done():
+			return
+		case <-s.jogKeyChanged:
+		case <-ticker.C:
+		}
+		s.paintJogKey()
+	}
+}
+
+// paintJogKey sends the jog state to the deck when it differs from what the
+// key last showed, or when jogKeyRepaintEvery has passed. A deck error is
+// logged once per distinct message, and the next check tries again.
+func (s *dialControlMotion) paintJogKey() {
+	s.dialMu.Lock()
+	on := s.jogEnabled
+	s.dialMu.Unlock()
+	now := s.now()
+	if s.paintedOn != nil && *s.paintedOn == on && now.Sub(s.paintedAt) < jogKeyRepaintEvery {
+		return
+	}
+
+	text, color := "Jog off", "red"
+	if on {
+		text, color = "Jog on", "green"
+	}
+	ctx, cancel := context.WithTimeout(s.cancelCtx, jogKeyCallTimeout)
+	defer cancel()
+	_, err := s.deck.DoCommand(ctx, map[string]any{"update_display": map[string]any{
+		"keys": map[string]any{s.cfg.JogKey: map[string]any{"text": text, "color": color}},
+	}})
+	if err != nil {
+		if msg := err.Error(); msg != s.lastJogKeyError {
+			s.logger.Warnw("cannot show the jog state on the stream deck", "stream_deck_name", s.cfg.StreamDeckName, "jog_key", s.cfg.JogKey, "error", err)
+			s.lastJogKeyError = msg
+		}
+		return
+	}
+	s.paintedOn = &on
+	s.paintedAt = now
+	s.lastJogKeyError = ""
 }
 
 // dropPending discards the turns waiting for the next flush.
